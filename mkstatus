@@ -2,29 +2,42 @@
 #
 # mkstatus - Generate weekly status report
 #
-# Collects data from Jira, GitLab MRs, git repos, and an optional
-# calendar file, then assembles a status report in the standard
-# team format.
+# Collects data from Jira, GitLab MRs, git repos, Cursor chats, and an
+# optional calendar (zip or live secret iCal URL), then assembles a
+# status report in the standard team format.
 #
-# Requires: myjiras, mygitlab-mrs, gitnice (in $PATH)
-# Optional: ~/.config/mkstatus/repos.conf (list of git repos)
-# Optional: ~/status/calendar.ics (exported Google Calendar)
+# Requires: myjiras, gitnice (in $PATH), python3
+# Optional: cursor-sync-chats, mr-review-stats, rsync/ssh
 #
 # Usage:
-#   mkstatus                    # Report for this week
-#   mkstatus -s 2026-04-07      # Report since a specific date
-#   mkstatus -o 2026-04-10      # Add an off-day
-#   mkstatus -o 2026-04-10 -o 2026-04-11  # Multiple off-days
-#   mkstatus -p 2026-05-22 -p 2026-05-27  # Specific PTO days
-#   mkstatus -P 2026-05-19 2026-05-23     # PTO date range (inclusive)
-#   mkstatus -f output.txt      # Write to specific file
-#   mkstatus -e                 # Open in $EDITOR after generating
+#   mkstatus config             # Interactive config menu
+#   mkstatus [OPTIONS]          # Generate report
+#
+# Config: ~/.config/mkstatus/mkstatus-config
 #
 
 declare -r CONF_DIR="$HOME/.config/mkstatus"
+declare -r MKSTATUS_CONF="$CONF_DIR/mkstatus-config"
 declare -r REPOS_CONF="$CONF_DIR/repos.conf"
+declare -r LEGACY_CALENDAR_CONF="$CONF_DIR/calendar.conf"
 declare -r CALENDAR_FILE="$HOME/status/calendar.ics"
 declare -r STATUS_DIR="$HOME/status"
+declare -r MR_REVIEW_DIR="$HOME/.data/mr-review"
+declare -r MR_REVIEW_LOG="$MR_REVIEW_DIR/mr-review-history.log"
+
+# Default tool repos checked for Executive Summary "Tools" and AI chat mining
+declare -a TOOL_REPOS=(
+    "$HOME/bin"
+    "$HOME/patchtools"
+    "$HOME/isb"
+)
+
+# Loaded from mkstatus-config (multi-value keys use arrays)
+declare cfg_calendar_zip=""
+declare cfg_ical_url=""
+declare -a cfg_chat_hosts=()
+declare -a cfg_review_hosts=()
+declare cfg_dirty=false
 
 declare since_date=""
 declare report_date=""
@@ -35,13 +48,15 @@ declare calendar_zip=""
 declare b_edit=false
 declare sep="=========================================================================="
 declare subsep="--------------------------------------------------------------------------"
+declare tools_activity=false
 
 usage() {
     cat <<EOF
 mkstatus - Generate weekly status report
 
 USAGE
-    mkstatus [OPTIONS]
+    mkstatus config             Interactive configuration menu
+    mkstatus [OPTIONS]          Generate a status report
 
 OPTIONS
     -s DATE     Report since date (default: 7 days ago) (YYYY-MM-DD)
@@ -49,68 +64,450 @@ OPTIONS
     -o DATE     Off-day to note (repeatable) (YYYY-MM-DD or YYYYMMDD)
     -p DATE     PTO day to note (repeatable) (YYYY-MM-DD)
     -P START END  PTO date range, inclusive (YYYY-MM-DD YYYY-MM-DD)
-    -z FILE     Calendar zip file (extracts .ics to ~/status/calendar.ics)
+    -z FILE     Calendar zip (also remembered as calendar-zip in config)
     -f FILE     Output file (default: ~/status/Status-YYYY-MM-DD.txt)
     -e          Open in \$EDITOR after generating
     -h          Show this help
 
-CONFIGURATION
-    Repo list:  $REPOS_CONF
-                One repo per line: /path/to/repo [label]
-                Example:
-                    \$HOME/patchtools Patchtools
-                    \$HOME/bin Workflow Scripts
+CONFIGURATION  ($MKSTATUS_CONF)
+    calendar-zip: PATH          Google Calendar export zip (overwrites calendar.ics)
+    ical-url: URL               Optional secret iCal URL for live fetch
+    chat-host: HOST             Cursor chat host (/etc/hosts alias OK; repeatable)
+                                Pulled via: cursor-sync-chats --pull HOST
+    review-data: HOST           mr-review history host (repeatable)
+                                Synced via rsync of ~/.data/mr-review/mr-review-history.log
 
-    Calendar:   $CALENDAR_FILE
-                Export from Google Calendar as ICS to this path.
-                Meetings for the report week will be extracted.
+    Repo list remains: $REPOS_CONF
 
 FIRST-TIME SETUP
-    Run: mkstatus -h
-    Then create $REPOS_CONF with your git repos.
+    mkstatus config
 EOF
     exit 0
 }
 
+# ---------------------------------------------------------------------------
+# Config file: key: value  (repeatable keys: chat-host, review-data)
+# ---------------------------------------------------------------------------
+
+expand_path() {
+    local p="$1"
+    p="${p/#\~/$HOME}"
+    p="${p/#\$HOME/$HOME}"
+    printf '%s' "$p"
+}
+
+host_resolvable() {
+    local host="$1"
+    # Accept /etc/hosts aliases and DNS names; warn only if getent misses.
+    if ! getent hosts "$host" &>/dev/null; then
+        echo "Note: '$host' not in getent hosts (DNS/SSH may still work)." >&2
+    fi
+    return 0
+}
+
+load_mkstatus_config() {
+    cfg_calendar_zip=""
+    cfg_ical_url=""
+    cfg_chat_hosts=()
+    cfg_review_hosts=()
+
+    mkdir -p "$CONF_DIR"
+
+    if [[ ! -f "$MKSTATUS_CONF" ]]; then
+        # Migrate secret URL from legacy calendar.conf if present
+        local legacy_url=""
+        if [[ -f "$LEGACY_CALENDAR_CONF" ]]; then
+            # shellcheck disable=SC1090
+            source "$LEGACY_CALENDAR_CONF" 2>/dev/null || true
+            legacy_url="${ICAL_URL:-}"
+        fi
+        cat > "$MKSTATUS_CONF" <<EOCONF
+# mkstatus-config — managed by \`mkstatus config\`
+# Blank lines and # comments are ignored.
+# Repeat chat-host / review-data for multiple machines.
+# Host values may be /etc/hosts aliases (e.g. dl380).
+
+# calendar-zip: $HOME/status/tcamuso@redhat.com.ical.zip
+# ical-url: https://calendar.google.com/calendar/ical/.../basic.ics
+EOCONF
+        if [[ -n "$legacy_url" ]]; then
+            printf 'ical-url: %s\n' "$legacy_url" >> "$MKSTATUS_CONF"
+        fi
+        echo "Created $MKSTATUS_CONF"
+    fi
+
+    local line key val
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%%$'\r'}"
+        [[ "$line" =~ ^[[:space:]]*# ]] && continue
+        [[ -z "${line//[[:space:]]/}" ]] && continue
+        if [[ "$line" =~ ^([A-Za-z0-9_-]+)[[:space:]]*:[[:space:]]*(.*)$ ]]; then
+            key="${BASH_REMATCH[1]}"
+            val="${BASH_REMATCH[2]}"
+            val="${val#"${val%%[![:space:]]*}"}"
+            val="${val%"${val##*[![:space:]]}"}"
+        else
+            echo "Warning: ignoring malformed config line: $line" >&2
+            continue
+        fi
+        case "$key" in
+            calendar-zip) cfg_calendar_zip=$(expand_path "$val") ;;
+            ical-url)     cfg_ical_url="$val" ;;
+            chat-host)    [[ -n "$val" ]] && cfg_chat_hosts+=("$val") ;;
+            review-data)  [[ -n "$val" ]] && cfg_review_hosts+=("$val") ;;
+            *) echo "Warning: unknown config key '$key'" >&2 ;;
+        esac
+    done < "$MKSTATUS_CONF"
+}
+
+save_mkstatus_config() {
+    mkdir -p "$CONF_DIR"
+    {
+        cat <<'HDR'
+# mkstatus-config — managed by `mkstatus config`
+# Blank lines and # comments are ignored.
+# Repeat chat-host / review-data for multiple machines.
+# Host values may be /etc/hosts aliases (e.g. dl380).
+
+HDR
+        if [[ -n "$cfg_calendar_zip" ]]; then
+            printf 'calendar-zip: %s\n' "$cfg_calendar_zip"
+        else
+            echo "# calendar-zip: $HOME/status/tcamuso@redhat.com.ical.zip"
+        fi
+        if [[ -n "$cfg_ical_url" ]]; then
+            printf 'ical-url: %s\n' "$cfg_ical_url"
+        else
+            echo "# ical-url: https://calendar.google.com/calendar/ical/.../basic.ics"
+        fi
+        echo ""
+        if ((${#cfg_chat_hosts[@]})); then
+            local h
+            for h in "${cfg_chat_hosts[@]}"; do
+                printf 'chat-host: %s\n' "$h"
+            done
+        else
+            echo "# chat-host: dl380"
+        fi
+        echo ""
+        if ((${#cfg_review_hosts[@]})); then
+            local h
+            for h in "${cfg_review_hosts[@]}"; do
+                printf 'review-data: %s\n' "$h"
+            done
+        else
+            echo "# review-data: dl380"
+        fi
+    } > "$MKSTATUS_CONF"
+    cfg_dirty=false
+    echo "Saved $MKSTATUS_CONF"
+}
+
+show_mkstatus_config() {
+    echo ""
+    echo "Current mkstatus config ($MKSTATUS_CONF)"
+    echo "----------------------------------------"
+    echo "calendar-zip: ${cfg_calendar_zip:-(unset)}"
+    if [[ -n "$cfg_ical_url" ]]; then
+        echo "ical-url:     ${cfg_ical_url:0:60}..."
+    else
+        echo "ical-url:     (unset)"
+    fi
+    if ((${#cfg_chat_hosts[@]})); then
+        local h
+        for h in "${cfg_chat_hosts[@]}"; do
+            echo "chat-host:    $h"
+        done
+    else
+        echo "chat-host:    (none)"
+    fi
+    if ((${#cfg_review_hosts[@]})); then
+        local h
+        for h in "${cfg_review_hosts[@]}"; do
+            echo "review-data:  $h"
+        done
+    else
+        echo "review-data:  (none)"
+    fi
+    echo "repos.conf:   $REPOS_CONF"
+    echo ""
+}
+
+array_contains() {
+    local needle="$1"; shift
+    local x
+    for x in "$@"; do
+        [[ "$x" == "$needle" ]] && return 0
+    done
+    return 1
+}
+
+remove_from_array() {
+    # remove_from_array varname value
+    local -n _arr=$1
+    local drop="$2"
+    local -a _keep=()
+    local x
+    for x in "${_arr[@]}"; do
+        [[ "$x" == "$drop" ]] || _keep+=("$x")
+    done
+    _arr=("${_keep[@]}")
+}
+
+prompt_line() {
+    local prompt="$1"
+    local default="$2"
+    local reply
+    if [[ -n "$default" ]]; then
+        read -r -p "$prompt [$default]: " reply
+        printf '%s' "${reply:-$default}"
+    else
+        read -r -p "$prompt: " reply
+        printf '%s' "$reply"
+    fi
+}
+
+config_menu() {
+    load_mkstatus_config
+    local choice host path url idx
+
+    while true; do
+        show_mkstatus_config
+        cat <<EOF
+mkstatus config menu
+  1) Set calendar-zip path (Google Calendar export .zip)
+  2) Set ical-url (secret iCal address; optional)
+  3) Clear ical-url
+  4) Add chat-host
+  5) Remove chat-host
+  6) Add review-data host
+  7) Remove review-data host
+  8) Edit repos.conf in \$EDITOR
+  9) Save
+  0) Quit
+EOF
+        read -r -p "Choice: " choice
+        case "$choice" in
+            1)
+                path=$(prompt_line "Path to calendar .zip" "${cfg_calendar_zip:-$STATUS_DIR/tcamuso@redhat.com.ical.zip}")
+                path=$(expand_path "$path")
+                if [[ -n "$path" ]]; then
+                    cfg_calendar_zip="$path"
+                    cfg_dirty=true
+                    if [[ ! -f "$path" ]]; then
+                        echo "Note: file does not exist yet: $path"
+                    fi
+                fi
+                ;;
+            2)
+                url=$(prompt_line "Secret iCal URL" "$cfg_ical_url")
+                cfg_ical_url="$url"
+                cfg_dirty=true
+                ;;
+            3)
+                cfg_ical_url=""
+                cfg_dirty=true
+                echo "Cleared ical-url."
+                ;;
+            4)
+                host=$(prompt_line "chat-host (/etc/hosts alias OK)" "dl380")
+                if [[ -n "$host" ]]; then
+                    host_resolvable "$host"
+                    if array_contains "$host" "${cfg_chat_hosts[@]}"; then
+                        echo "Already listed: $host"
+                    else
+                        cfg_chat_hosts+=("$host")
+                        cfg_dirty=true
+                    fi
+                fi
+                ;;
+            5)
+                if ! ((${#cfg_chat_hosts[@]})); then
+                    echo "No chat-host entries."
+                    continue
+                fi
+                echo "Select chat-host to remove:"
+                idx=1
+                for host in "${cfg_chat_hosts[@]}"; do
+                    echo "  $idx) $host"
+                    ((idx++))
+                done
+                read -r -p "Number (or Enter to cancel): " idx
+                if [[ "$idx" =~ ^[0-9]+$ ]] && (( idx >= 1 && idx <= ${#cfg_chat_hosts[@]} )); then
+                    host="${cfg_chat_hosts[$((idx-1))]}"
+                    remove_from_array cfg_chat_hosts "$host"
+                    cfg_dirty=true
+                fi
+                ;;
+            6)
+                host=$(prompt_line "review-data host (/etc/hosts alias OK)" "dl380")
+                if [[ -n "$host" ]]; then
+                    host_resolvable "$host"
+                    if array_contains "$host" "${cfg_review_hosts[@]}"; then
+                        echo "Already listed: $host"
+                    else
+                        cfg_review_hosts+=("$host")
+                        cfg_dirty=true
+                    fi
+                fi
+                ;;
+            7)
+                if ! ((${#cfg_review_hosts[@]})); then
+                    echo "No review-data entries."
+                    continue
+                fi
+                echo "Select review-data host to remove:"
+                idx=1
+                for host in "${cfg_review_hosts[@]}"; do
+                    echo "  $idx) $host"
+                    ((idx++))
+                done
+                read -r -p "Number (or Enter to cancel): " idx
+                if [[ "$idx" =~ ^[0-9]+$ ]] && (( idx >= 1 && idx <= ${#cfg_review_hosts[@]} )); then
+                    host="${cfg_review_hosts[$((idx-1))]}"
+                    remove_from_array cfg_review_hosts "$host"
+                    cfg_dirty=true
+                fi
+                ;;
+            8)
+                init_repos_conf
+                ${EDITOR:-vi} "$REPOS_CONF"
+                ;;
+            9)
+                save_mkstatus_config
+                ;;
+            0|q|Q)
+                if $cfg_dirty; then
+                    read -r -p "Unsaved changes. Save before quit? [Y/n]: " reply
+                    if [[ ! "$reply" =~ ^[Nn] ]]; then
+                        save_mkstatus_config
+                    fi
+                fi
+                return 0
+                ;;
+            *)
+                echo "Invalid choice."
+                ;;
+        esac
+    done
+}
+
+# ---------------------------------------------------------------------------
+# Calendar / remote sync helpers
+# ---------------------------------------------------------------------------
+
 extract_calendar_zip() {
-    if [[ -z "$calendar_zip" ]]; then
+    local zip_path="${1:-$calendar_zip}"
+
+    if [[ -z "$zip_path" ]]; then
         return 0
     fi
 
-    if [[ ! -f "$calendar_zip" ]]; then
-        echo "Error: Calendar zip file not found: $calendar_zip" >&2
+    zip_path=$(expand_path "$zip_path")
+
+    if [[ ! -f "$zip_path" ]]; then
+        echo "Error: Calendar zip file not found: $zip_path" >&2
         return 1
     fi
 
     local tmpdir
     tmpdir=$(mktemp -d)
-    
-    if ! unzip -q "$calendar_zip" -d "$tmpdir" 2>/dev/null; then
-        echo "Error: Failed to extract $calendar_zip" >&2
+
+    if ! unzip -q "$zip_path" -d "$tmpdir" 2>/dev/null; then
+        echo "Error: Failed to extract $zip_path" >&2
         rm -rf "$tmpdir"
         return 1
     fi
 
     local ics_file
     ics_file=$(find "$tmpdir" -name "*.ics" -type f | grep -v "resource.calendar" | head -1)
-    
+
     if [[ -z "$ics_file" ]]; then
-        echo "Error: No .ics file found in $calendar_zip" >&2
+        echo "Error: No .ics file found in $zip_path" >&2
         rm -rf "$tmpdir"
         return 1
     fi
 
+    mkdir -p "$STATUS_DIR"
+    # Always overwrite the working calendar used by extract_meetings
     cp -f "$ics_file" "$CALENDAR_FILE"
-    echo "Extracted calendar to $CALENDAR_FILE"
+    echo "Extracted $(basename "$ics_file") from $(basename "$zip_path") -> $CALENDAR_FILE (overwrote)"
     rm -rf "$tmpdir"
+
+    # Remember zip path in config so -z is not required next time
+    if [[ "$cfg_calendar_zip" != "$zip_path" ]]; then
+        cfg_calendar_zip="$zip_path"
+        save_mkstatus_config
+    fi
     return 0
 }
 
-init_config() {
-    if [[ ! -d "$CONF_DIR" ]]; then
-        mkdir -p "$CONF_DIR"
+fetch_calendar_url() {
+    local ical_url="${cfg_ical_url:-}"
+
+    if [[ -z "$ical_url" ]]; then
+        return 0
     fi
 
+    echo "Fetching calendar from ical-url..."
+    mkdir -p "$STATUS_DIR"
+    if curl -fsSL --max-time 60 "$ical_url" -o "$CALENDAR_FILE.tmp"; then
+        if grep -q '^BEGIN:VCALENDAR' "$CALENDAR_FILE.tmp" 2>/dev/null; then
+            mv -f "$CALENDAR_FILE.tmp" "$CALENDAR_FILE"
+            echo "Updated $CALENDAR_FILE from ical-url (overwrote)"
+            return 0
+        fi
+        echo "Warning: ical-url response was not a VCALENDAR; keeping prior calendar." >&2
+        rm -f "$CALENDAR_FILE.tmp"
+        return 0
+    fi
+
+    echo "Warning: Failed to fetch ical-url; keeping prior calendar if present." >&2
+    rm -f "$CALENDAR_FILE.tmp"
+    return 0
+}
+
+sync_chat_hosts() {
+    if ! ((${#cfg_chat_hosts[@]})); then
+        return 0
+    fi
+
+    if ! command -v cursor-sync-chats &>/dev/null; then
+        echo "Warning: cursor-sync-chats not in PATH; skipping chat-host sync." >&2
+        return 0
+    fi
+
+    local host
+    for host in "${cfg_chat_hosts[@]}"; do
+        echo "Pulling Cursor chats from $host ..."
+        if ! cursor-sync-chats --pull "$host"; then
+            echo "Warning: cursor-sync-chats --pull $host failed" >&2
+        fi
+    done
+}
+
+sync_review_data_hosts() {
+    if ! ((${#cfg_review_hosts[@]})); then
+        return 0
+    fi
+
+    mkdir -p "$MR_REVIEW_DIR"
+
+    local host rsync_ssh
+    rsync_ssh='ssh -4 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null'
+    for host in "${cfg_review_hosts[@]}"; do
+        echo "Syncing mr-review history from $host ..."
+        if ! rsync -Pat --update -e "$rsync_ssh" \
+            "$host:.data/mr-review/mr-review-history.log" \
+            "$MR_REVIEW_DIR/"; then
+            echo "Warning: rsync mr-review history from $host failed" >&2
+        else
+            echo "Updated $MR_REVIEW_LOG from $host"
+        fi
+    done
+}
+
+init_repos_conf() {
     if [[ ! -f "$REPOS_CONF" ]]; then
         cat > "$REPOS_CONF" <<'EOCONF'
 # mkstatus repos.conf
@@ -120,11 +517,16 @@ init_config() {
 # Example:
 # /home/tcamuso/patchtools Patchtools
 # /home/tcamuso/bin Workflow Scripts
+# /home/tcamuso/isb isb
 EOCONF
         echo "Created default config: $REPOS_CONF"
-        echo "Edit it to add your git repos, then re-run."
-        exit 0
     fi
+}
+
+init_config() {
+    mkdir -p "$CONF_DIR" "$STATUS_DIR"
+    load_mkstatus_config
+    init_repos_conf
 }
 
 parse_args() {
@@ -180,6 +582,59 @@ emit_section() {
     emit "$subsep"
 }
 
+detect_tools_activity() {
+    tools_activity=false
+    local repo
+
+    for repo in "${TOOL_REPOS[@]}"; do
+        if [[ -d "$repo/.git" ]] \
+           && [[ -n "$(git -C "$repo" log --oneline --since="$since_date" -n 1 2>/dev/null)" ]]; then
+            tools_activity=true
+            return 0
+        fi
+    done
+
+    if [[ -f "$REPOS_CONF" ]]; then
+        while IFS= read -r line; do
+            [[ "$line" =~ ^[[:space:]]*# ]] && continue
+            [[ -z "$line" ]] && continue
+            repo=$(echo "$line" | awk '{print $1}')
+            repo=$(expand_path "$repo")
+            if [[ -d "$repo/.git" ]] \
+               && [[ -n "$(git -C "$repo" log --oneline --since="$since_date" -n 1 2>/dev/null)" ]]; then
+                tools_activity=true
+                return 0
+            fi
+        done < "$REPOS_CONF"
+    fi
+}
+
+jira_exec_bullets() {
+    if ! command -v myjiras &>/dev/null; then
+        return 0
+    fi
+
+    local raw
+    raw=$(myjiras -R assignee -q "updated >= $since_date" -S 2>/dev/null) || return 0
+    raw=$(echo "$raw" | sed 's/\x1b\[[0-9;]*m//g')
+
+    echo "$raw" | sed -n 's/^[0-9][0-9]*\.[[:space:]]*//p' | while IFS= read -r line; do
+        [[ -z "$line" ]] && continue
+        local key status rest
+        key=$(echo "$line" | awk '{print $1}')
+        status=$(echo "$line" | sed -n 's/^[^[]*\[\([^]]*\)\].*/\1/p')
+        rest=$(echo "$line" | sed 's/^[^:]*:[[:space:]]*//')
+        if ((${#rest} > 72)); then
+            rest="${rest:0:69}..."
+        fi
+        if [[ -n "$status" ]]; then
+            emit "- $key [$status]: $rest"
+        else
+            emit "- $key: $rest"
+        fi
+    done
+}
+
 generate_header() {
     emit ""
     emit "$report_date"
@@ -199,11 +654,14 @@ generate_executive_summary() {
     if [[ -f "$CALENDAR_FILE" ]]; then
         extract_meetings
     else
-        emit "  [TODO: Add meetings from calendar]"
+        emit "  [No calendar.ics — set calendar-zip / ical-url via: mkstatus config]"
     fi
 
-    emit "- [TODO: Add key work items]"
-    emit "- Some tools work"
+    jira_exec_bullets
+
+    if $tools_activity; then
+        emit "- Tools"
+    fi
 }
 
 extract_meetings() {
@@ -278,33 +736,177 @@ generate_patchreviews() {
     emit "- Up to date and continuing."
 }
 
+index_cursor_chats() {
+    local bucket="$1"
+
+    python3 - "$since_date" "$bucket" <<'PY'
+import json, re, sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+since_s, bucket = sys.argv[1], sys.argv[2]
+since = datetime.strptime(since_s, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp()
+
+projects = Path.home() / ".cursor" / "projects"
+if not projects.is_dir():
+    print("[No ~/.cursor/projects — no Cursor chats found]")
+    sys.exit(0)
+
+tool_hints = re.compile(
+    r"(~/bin|/bin/mkstatus|mkstatus|~/patchtools|patchtools|~/isb|\bisb\b|"
+    r"mr-review|myjiras|mygitlab|bkr-query|gitnice)",
+    re.I,
+)
+house_hints = re.compile(
+    r"(connectivity|network|vpn|ssh|vnc|csb|provision|bootstrap|"
+    r"bitwarden|credential|deploy.?key|token|host.?key|infosec|"
+    r"gitlab.*key|github.*access|lab access|workstation|remmina|"
+    r"cursor-sync|fix-cursor|bwsecrets|copykey)",
+    re.I,
+)
+
+def first_user_query(path: Path):
+    try:
+        text = path.read_text(errors="ignore")
+    except OSError:
+        return None, None
+    for line in text.splitlines():
+        try:
+            o = json.loads(line)
+        except Exception:
+            continue
+        role = o.get("role") or (o.get("message") or {}).get("role")
+        if role != "user":
+            continue
+        content = (o.get("message") or {}).get("content")
+        t = ""
+        if isinstance(content, list):
+            for c in content:
+                if isinstance(c, dict) and c.get("type") == "text":
+                    t += c.get("text", "")
+        elif isinstance(content, str):
+            t = content
+        tm = re.search(r"<timestamp>(.*?)</timestamp>", t)
+        m = re.search(r"<user_query>\s*(.*?)\s*</user_query>", t, re.S)
+        q = (m.group(1).strip() if m else t.strip())
+        q = re.sub(r"\s+", " ", q)
+        return (tm.group(1) if tm else ""), q[:240]
+    return None, None
+
+hits = []
+for base in projects.glob("*/agent-transcripts"):
+    proj = base.parent.name
+    for p in base.iterdir():
+        if not p.is_dir() or p.name == "subagents":
+            continue
+        jl = p / f"{p.name}.jsonl"
+        if not jl.exists():
+            continue
+        try:
+            mt = jl.stat().st_mtime
+        except OSError:
+            continue
+        if mt < since:
+            continue
+        ts, q = first_user_query(jl)
+        if not q:
+            continue
+        blob = f"{proj} {q}"
+        is_tools = bool(tool_hints.search(blob)) or any(
+            x in proj for x in ("home-tcamuso-bin", "home-tcamuso-patchtools", "home-tcamuso-isb")
+        )
+        is_house = bool(house_hints.search(blob)) or "csb" in proj.lower()
+        if "kernel" in proj and not tool_hints.search(q) and not house_hints.search(q):
+            continue
+        if bucket == "tools" and not is_tools:
+            continue
+        if bucket == "housekeeping" and not is_house:
+            continue
+        if bucket == "tools" and is_house and not tool_hints.search(q):
+            if house_hints.search(q) and not tool_hints.search(q):
+                continue
+        hits.append((mt, ts or "", proj, p.name, q))
+
+hits.sort()
+if not hits:
+    print(f"[No Cursor chats matched '{bucket}' since {since_s}]")
+    sys.exit(0)
+
+print(f"Cursor chat cues since {since_s} ({len(hits)}):")
+print("")
+for mt, ts, proj, cid, q in hits[:40]:
+    day = datetime.fromtimestamp(mt).strftime("%Y-%m-%d")
+    label = ts or day
+    print(f"* [{label}] ({proj})")
+    print(f"  {q}")
+    print(f"  id: {cid}")
+    print("")
+if len(hits) > 40:
+    print(f"... plus {len(hits) - 40} more chats")
+PY
+}
+
 generate_ai_section() {
-    emit_section "Incorporating Agentic AI"
+    emit_section "AI Assisted Tools Development"
     emit ""
-    emit "[TODO: Describe AI-assisted work this week]"
+    emit "[ENRICH: Summarize Cursor chats below into management prose for"
+    emit " AI-assisted work on ~/bin, ~/patchtools, and ~/isb. Monospace,"
+    emit " wrap ~75 cols. Remove this marker when done.]"
     emit ""
-    emit "Tooling"
-    emit "-------"
-    emit "[TODO: List any new tools or enhancements]"
+
+    local indexed
+    indexed=$(index_cursor_chats tools 2>/dev/null)
+    if [[ -n "$indexed" ]]; then
+        emit "$indexed"
+    else
+        emit "[No tool-related Cursor chats found in range]"
+    fi
+}
+
+generate_housekeeping_section() {
+    emit_section "Housekeeping"
+    emit ""
+    emit "[ENRICH: Summarize Cursor chats below into Housekeeping prose"
+    emit " (connectivity, CSB, provisioning, credentials, host access)."
+    emit " Monospace, wrap ~75 cols. Remove this marker when done.]"
+    emit ""
+
+    local indexed
+    indexed=$(index_cursor_chats housekeeping 2>/dev/null)
+    if [[ -n "$indexed" ]]; then
+        emit "$indexed"
+    else
+        emit "[No housekeeping-related Cursor chats found in range]"
+    fi
 }
 
 generate_jira_section() {
     emit_section "Jira Activity where I am assignee"
     emit ""
     emit "Condensed from:"
-    emit "myjiras -R assignee -q 'updated >= $since_date'"
+    emit "myjiras -R assignee -q 'updated >= $since_date' -H -c"
+    emit ""
+    emit "[ENRICH: Condense history/comments into what changed in-range;"
+    emit " drop Interested Parties noise; keep human status/fix/comment"
+    emit " signal. Remove this marker when done.]"
     emit ""
 
     if command -v myjiras &>/dev/null; then
         local jira_output
-        jira_output=$(myjiras -R assignee -q "updated >= $since_date" 2>&1)
+        jira_output=$(myjiras -R assignee -q "updated >= $since_date" -H -c 2>&1)
         if [[ $? -eq 0 && -n "$jira_output" ]]; then
             local cleaned
             cleaned=$(echo "$jira_output" | sed 's/\x1b\[[0-9;]*m//g')
+            cleaned=$(echo "$cleaned" | awk '
+                /Interested_Parties:/ { next }
+                /Interested Parties$/ { skip=1; next }
+                skip && /^[[:space:]]/ { next }
+                { skip=0; print }
+            ')
             emit "$cleaned"
         else
             emit "[ERROR: myjiras failed or returned empty output]"
-            emit "[Run manually: myjiras -R assignee -q 'updated >= $since_date']"
+            emit "[Run manually: myjiras -R assignee -q 'updated >= $since_date' -H -c]"
         fi
     else
         emit "[myjiras not found in PATH]"
@@ -326,6 +928,7 @@ generate_tools_section() {
 
         local repo_path label
         repo_path=$(echo "$line" | awk '{print $1}')
+        repo_path=$(expand_path "$repo_path")
         label=$(echo "$line" | awk '{$1=""; print}' | sed 's/^ *//')
 
         if [[ -z "$label" ]]; then
@@ -378,12 +981,36 @@ generate_tools_section() {
     done < "$REPOS_CONF"
 }
 
+prepare_inputs() {
+    # 1) Optional live iCal
+    fetch_calendar_url
+
+    # 2) Zip: CLI -z wins, else configured calendar-zip; always overwrites calendar.ics
+    local zip_to_use="${calendar_zip:-$cfg_calendar_zip}"
+    if [[ -n "$zip_to_use" ]]; then
+        extract_calendar_zip "$zip_to_use" || return 1
+    fi
+
+    # 3) Remote Cursor chats
+    sync_chat_hosts
+
+    # 4) Remote mr-review history
+    sync_review_data_hosts
+}
+
 main() {
+    if [[ "${1:-}" == "config" ]]; then
+        shift
+        config_menu "$@"
+        exit 0
+    fi
+
     parse_args "$@"
     init_config
-    extract_calendar_zip || exit 1
 
-    mkdir -p "$STATUS_DIR"
+    prepare_inputs || exit 1
+
+    detect_tools_activity
 
     : > "$output_file"
 
@@ -391,14 +1018,20 @@ main() {
     generate_executive_summary
     generate_patchreviews
     generate_ai_section
+    generate_housekeeping_section
     generate_jira_section
     generate_tools_section
 
     echo ""
     echo "Status report written to: $output_file"
     echo ""
-    echo "Sections marked [TODO] need your input:"
-    grep -n '\[TODO' "$output_file" | sed 's/^/  /'
+    if grep -q '\[ENRICH' "$output_file"; then
+        echo "Sections marked [ENRICH] are ready for Cursor rule enrichment:"
+        grep -n '\[ENRICH' "$output_file" | sed 's/^/  /'
+        echo ""
+        echo "Ask Cursor: \"Enrich the status report at $output_file\""
+        echo "(uses the mkstatus-enrich rule under .cursor/rules/)."
+    fi
     echo ""
 
     if $b_edit && [[ -n "$EDITOR" ]]; then
