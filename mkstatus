@@ -12,6 +12,7 @@
 # Usage:
 #   mkstatus config             # Interactive config menu
 #   mkstatus [OPTIONS]          # Generate report
+#   mkstatus -s DATE -E         # Generate and enrich via Cursor Agent
 #
 # Config: ~/.config/mkstatus/mkstatus-config
 #
@@ -35,6 +36,7 @@ declare -a TOOL_REPOS=(
 # Loaded from mkstatus-config (multi-value keys use arrays)
 declare cfg_calendar_zip=""
 declare cfg_ical_url=""
+declare cfg_cursor_api_key_file=""
 declare -a cfg_chat_hosts=()
 declare -a cfg_review_hosts=()
 declare cfg_dirty=false
@@ -46,9 +48,13 @@ declare -a pto_days=()
 declare output_file=""
 declare calendar_zip=""
 declare b_edit=false
+declare b_enrich=false
 declare sep="=========================================================================="
 declare subsep="--------------------------------------------------------------------------"
 declare tools_activity=false
+
+# Workspace that holds .cursor/rules/mkstatus-enrich.mdc
+declare -r MKSTATUS_WORKSPACE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
     cat <<EOF
@@ -67,6 +73,9 @@ OPTIONS
     -z FILE     Calendar zip (also remembered as calendar-zip in config)
     -f FILE     Output file (default: ~/status/Status-YYYY-MM-DD.txt)
     -e          Open in \$EDITOR after generating
+    -E, --enrich
+                After generating, run Cursor agent to fill [ENRICH]
+                markers using .cursor/rules/mkstatus-enrich.mdc
     -h          Show this help
 
 CONFIGURATION  ($MKSTATUS_CONF)
@@ -76,6 +85,8 @@ CONFIGURATION  ($MKSTATUS_CONF)
                                 Pulled via: cursor-sync-chats --pull HOST
     review-data: HOST           mr-review history host (repeatable)
                                 Synced via rsync of ~/.data/mr-review/mr-review-history.log
+    cursor-api-key-file: PATH   File containing CURSOR_API_KEY for -E/--enrich
+                                (or export CURSOR_API_KEY / run: cursor agent login)
 
     Repo list remains: $REPOS_CONF
 
@@ -108,6 +119,7 @@ host_resolvable() {
 load_mkstatus_config() {
     cfg_calendar_zip=""
     cfg_ical_url=""
+    cfg_cursor_api_key_file=""
     cfg_chat_hosts=()
     cfg_review_hosts=()
 
@@ -153,6 +165,7 @@ EOCONF
         case "$key" in
             calendar-zip) cfg_calendar_zip=$(expand_path "$val") ;;
             ical-url)     cfg_ical_url="$val" ;;
+            cursor-api-key-file) cfg_cursor_api_key_file=$(expand_path "$val") ;;
             chat-host)    [[ -n "$val" ]] && cfg_chat_hosts+=("$val") ;;
             review-data)  [[ -n "$val" ]] && cfg_review_hosts+=("$val") ;;
             *) echo "Warning: unknown config key '$key'" >&2 ;;
@@ -179,6 +192,11 @@ HDR
             printf 'ical-url: %s\n' "$cfg_ical_url"
         else
             echo "# ical-url: https://calendar.google.com/calendar/ical/.../basic.ics"
+        fi
+        if [[ -n "$cfg_cursor_api_key_file" ]]; then
+            printf 'cursor-api-key-file: %s\n' "$cfg_cursor_api_key_file"
+        else
+            echo "# cursor-api-key-file: $HOME/.config/mkstatus/cursor-api-key"
         fi
         echo ""
         if ((${#cfg_chat_hosts[@]})); then
@@ -213,6 +231,7 @@ show_mkstatus_config() {
     else
         echo "ical-url:     (unset)"
     fi
+    echo "cursor-api-key-file: ${cfg_cursor_api_key_file:-(unset; use env or cursor agent login)}"
     if ((${#cfg_chat_hosts[@]})); then
         local h
         for h in "${cfg_chat_hosts[@]}"; do
@@ -282,8 +301,9 @@ mkstatus config menu
   5) Remove chat-host
   6) Add review-data host
   7) Remove review-data host
-  8) Edit repos.conf in \$EDITOR
-  9) Save
+  8) Set cursor-api-key-file (for -E/--enrich)
+  9) Edit repos.conf in \$EDITOR
+ 10) Save
   0) Quit
 EOF
         read -r -p "Choice: " choice
@@ -370,10 +390,24 @@ EOF
                 fi
                 ;;
             8)
+                path=$(prompt_line "Path to file holding CURSOR_API_KEY" \
+                    "${cfg_cursor_api_key_file:-$CONF_DIR/cursor-api-key}")
+                path=$(expand_path "$path")
+                cfg_cursor_api_key_file="$path"
+                cfg_dirty=true
+                if [[ ! -f "$path" ]]; then
+                    echo "Note: create $path with the key (chmod 600)."
+                    echo "Get a key from https://cursor.com/dashboard → API Keys"
+                    echo "Or run once: cursor agent login"
+                else
+                    chmod 600 "$path" 2>/dev/null || true
+                fi
+                ;;
+            9)
                 init_repos_conf
                 ${EDITOR:-vi} "$REPOS_CONF"
                 ;;
-            9)
+            10)
                 save_mkstatus_config
                 ;;
             0|q|Q)
@@ -552,10 +586,12 @@ parse_args() {
             -z) calendar_zip="$2"; shift 2 ;;
             -f) output_file="$2"; shift 2 ;;
             -e) b_edit=true; shift ;;
+            -E|--enrich) b_enrich=true; shift ;;
             -h) usage ;;
             *)  echo "Unknown option: $1"; usage ;;
         esac
     done
+
 
     if [[ -z "$report_date" ]]; then
         report_date=$(date +%Y%m%d)
@@ -998,6 +1034,150 @@ prepare_inputs() {
     sync_review_data_hosts
 }
 
+# Resolve Cursor Agent CLI: `cursor agent` or `cursor-agent` on PATH.
+find_cursor_agent() {
+    if command -v cursor &>/dev/null; then
+        # Prefer the IDE wrapper; it can bootstrap cursor-agent if needed.
+        printf '%s' "cursor-agent-via-cursor"
+        return 0
+    fi
+    if command -v cursor-agent &>/dev/null; then
+        printf '%s' "cursor-agent"
+        return 0
+    fi
+    return 1
+}
+
+run_cursor_agent() {
+    local mode
+    mode=$(find_cursor_agent) || return 1
+    case "$mode" in
+        cursor-agent-via-cursor)
+            cursor agent "$@"
+            ;;
+        cursor-agent)
+            cursor-agent "$@"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+# Load CURSOR_API_KEY from config file if not already in the environment.
+# IDE login does NOT authenticate the Agent CLI — need login or API key.
+ensure_cursor_agent_auth() {
+    if [[ -z "${CURSOR_API_KEY:-}" && -n "$cfg_cursor_api_key_file" && -f "$cfg_cursor_api_key_file" ]]; then
+        # Trim whitespace/newlines; do not echo the key
+        CURSOR_API_KEY=$(tr -d '[:space:]' < "$cfg_cursor_api_key_file")
+        export CURSOR_API_KEY
+    fi
+
+    if [[ -n "${CURSOR_API_KEY:-}" ]]; then
+        return 0
+    fi
+
+    # Session login from a prior `cursor agent login`
+    local status_out
+    status_out=$(run_cursor_agent status 2>&1 || true)
+    if ! grep -qi 'not logged in' <<<"$status_out"; then
+        return 0
+    fi
+
+    echo "Error: Cursor Agent CLI is not authenticated." >&2
+    echo "" >&2
+    echo "IDE chat login does not cover the Agent CLI used by -E/--enrich." >&2
+    echo "Pick one:" >&2
+    echo "  1) cursor agent login          # once; may open a browser" >&2
+    echo "  2) export CURSOR_API_KEY=...   # from https://cursor.com/dashboard → API Keys" >&2
+    echo "  3) mkstatus config → option 8  # set cursor-api-key-file (chmod 600)" >&2
+    echo "" >&2
+    echo "Meanwhile you can enrich in this IDE chat:" >&2
+    echo "  Enrich the status report at <path-to-Status-*.txt>" >&2
+    return 1
+}
+
+# Invoke Cursor agent non-interactively to fill [ENRICH] sections.
+enrich_status_report() {
+    local report="$1"
+    local rule="$MKSTATUS_WORKSPACE/.cursor/rules/mkstatus-enrich.mdc"
+    local prompt
+
+    if [[ ! -f "$report" ]]; then
+        echo "Error: report not found for enrichment: $report" >&2
+        return 1
+    fi
+
+    if ! grep -q '\[ENRICH' "$report"; then
+        echo "No [ENRICH] markers in $report; skipping agent enrichment."
+        return 0
+    fi
+
+    if ! find_cursor_agent &>/dev/null; then
+        echo "Error: Cursor Agent CLI not found (need 'cursor' or 'cursor-agent' in PATH)." >&2
+        echo "Install with: curl -fsS https://cursor.com/install | bash" >&2
+        echo "Or enrich manually in Cursor: \"Enrich the status report at $report\"" >&2
+        return 1
+    fi
+
+    if ! ensure_cursor_agent_auth; then
+        echo "Draft with [ENRICH] markers is still at: $report" >&2
+        return 1
+    fi
+
+    if [[ ! -f "$rule" ]]; then
+        echo "Warning: mkstatus-enrich rule missing at $rule" >&2
+        echo "Continuing; prompt will still request the same enrichment behavior." >&2
+    fi
+
+    prompt=$(cat <<EOF
+Follow the project rule mkstatus-enrich (see .cursor/rules/mkstatus-enrich.mdc).
+
+Enrich the weekly status report at:
+  $report
+
+Requirements:
+1. Replace every [ENRICH: ...] block in place and delete those marker lines.
+2. Fill AI Assisted Tools Development, Housekeeping, and Jira Activity using
+   the chat cues, Tools Diffs, and Jira history already in the file.
+3. Monospace-friendly wrapping at ~75 columns; do not invent work.
+4. Save the edited file to the same path. Do not create a copy.
+5. When finished, confirm briefly that no [ENRICH markers remain.
+EOF
+)
+
+    echo ""
+    echo "Enriching $report via Cursor Agent (-E)..."
+    echo "Workspace: $MKSTATUS_WORKSPACE (loads mkstatus-enrich rule)"
+    echo ""
+
+    # --print: non-interactive; --force/--trust: allow edits without prompts
+    # --workspace: bin repo so .cursor/rules/mkstatus-enrich.mdc applies
+    # --add-dir: status dir so the report path is in-workspace for tools
+    if ! run_cursor_agent \
+        -p \
+        --force \
+        --trust \
+        --workspace "$MKSTATUS_WORKSPACE" \
+        --add-dir "$STATUS_DIR" \
+        "$prompt"
+    then
+        echo "Error: Cursor Agent enrichment failed." >&2
+        echo "If this was an auth error, run: cursor agent login" >&2
+        echo "Draft with [ENRICH] markers is still at: $report" >&2
+        return 1
+    fi
+
+    if grep -q '\[ENRICH' "$report"; then
+        echo "Warning: [ENRICH] markers still present in $report after agent run." >&2
+        echo "You can re-run enrichment in Cursor chat, or: mkstatus -E is one-shot after generate." >&2
+        return 1
+    fi
+
+    echo "Enrichment complete: $report"
+    return 0
+}
+
 main() {
     if [[ "${1:-}" == "config" ]]; then
         shift
@@ -1025,11 +1205,15 @@ main() {
     echo ""
     echo "Status report written to: $output_file"
     echo ""
-    if grep -q '\[ENRICH' "$output_file"; then
+
+    if $b_enrich; then
+        enrich_status_report "$output_file" || exit 1
+    elif grep -q '\[ENRICH' "$output_file"; then
         echo "Sections marked [ENRICH] are ready for Cursor rule enrichment:"
         grep -n '\[ENRICH' "$output_file" | sed 's/^/  /'
         echo ""
-        echo "Ask Cursor: \"Enrich the status report at $output_file\""
+        echo "Re-run with -E/--enrich to fill them automatically, or ask Cursor:"
+        echo "  Enrich the status report at $output_file"
         echo "(uses the mkstatus-enrich rule under .cursor/rules/)."
     fi
     echo ""

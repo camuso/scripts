@@ -5,6 +5,9 @@ recovery/
 deprecated/
 exp/
 .*
+!.cursor/
+!.cursor/rules/
+!.cursor/rules/**
 .*.swp
 *.tgz
 *.tar

@@ -1,0 +1,55 @@
+---
+description: Enrich mkstatus Status-*.txt reports — fill [ENRICH] markers for AI tools, Housekeeping, and Jira
+globs: "**/Status-*.txt,**/mkstatus"
+alwaysApply: false
+---
+
+# mkstatus report enrichment
+
+When the user asks to enrich a status report, or opens a `Status-*.txt` that still has `[ENRICH]` markers, rewrite those sections into management-ready prose.
+
+Typical triggers:
+- `mkstatus -s DATE ... -E` / `--enrich` (Cursor Agent CLI, non-interactive)
+- Manual: after `mkstatus` writes `~/status/Status-YYYY-MM-DD.txt`, ask to enrich it
+
+## Workflow
+
+1. Read the target status file (path from the user, or the open `Status-*.txt`).
+2. Infer the report window from the header, `-s` in chat, "Condensed from:", and Tools Diffs.
+3. Replace each `[ENRICH: ...]` block **in place** and delete the marker lines.
+4. Wrap ~75 columns; monospace-friendly; `*` bullets (not numbered lists).
+5. Do not invent work — use chat cues, Tools Diffs, Jira history/comments, and patchreview stats in the file (plus cited transcripts/repos if needed).
+
+## AI Assisted Tools Development
+
+Source: Cursor chat cues in that section + Tools Diffs for `~/bin`, `~/patchtools`, `~/isb`.
+
+- Themed subheads (tool/repo name), short bullets, outcomes last.
+- Keep mkstatus / gitfirst / isb / mr-review tool work; skip unrelated kernel-backport agent noise unless it changed those tools.
+- Drop the raw "Cursor chat cues" listing once prose replaces it.
+
+## Housekeeping
+
+Source: chat cues about connectivity, CSB, provisioning, credentials, host/VPN/SSH/VNC, Bitwarden, deploy keys, Infosec, token diagnosis.
+
+- Style like prior reports: brief OVERVIEW, then short themed blocks.
+- If the only hit is a false credential alarm that belongs under Tools, say so briefly or fold into Tools and leave Housekeeping minimal.
+
+## Jira Activity
+
+- Keep issue keys, titles, URLs, status.
+- Condense `-H` / `-c` output to in-window human changes (status, resolution, fix version, real comments).
+- Drop Interested Parties / bot noise.
+- Prefer a short "In this window:" blurb per issue over a raw changelog dump.
+
+## Executive Summary
+
+- Do not add `TODO: Add key work items`.
+- Leave Meetings / auto Jira / `- Tools` unless asked to tighten.
+- Ensure `- Tools` is present when Tools Diffs show commits.
+
+## Done check
+
+- No `[ENRICH` left in the file.
+- Section titles: **AI Assisted Tools Development**, **Housekeeping** (not "Incorporating Agentic AI").
+- Tone matches recent `~/status/Status-*.txt` management reports.
