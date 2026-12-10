@@ -12,6 +12,7 @@ declare brewlink="https://brewweb.engineering.redhat.com/brew/taskinfo?taskID="
 
 declare -a opts=()
 declare -a ids=()
+declare user=
 
 declare usagestr="$(
 cat <<EOF
@@ -21,7 +22,7 @@ Options
 -------
    a:after  : after given date, e.g. 2026-12-10
    b:before : before given date, e.g. 2026-12-11
-
+   u:user   : default is \$USER
 \0
 EOF
 )"
@@ -87,10 +88,13 @@ parseopts() {
 	while (($# > 0)); do
 	    case "$1" in
 		-a ) shift
-		     opts+="--after $1"
+		     opts+=("--after" "$1")
 		     ;;
 		-b ) shift
-		     opts+="--before $1"
+		     opts+=("--before" "$1")
+		     ;;
+		-u ) shift
+		     user="$1"
 		     ;;
 		-h | --help )
 		     echo -e "$usagestr"
@@ -107,21 +111,29 @@ parseopts() {
 #*
 main() {
 	local id=
+	local lines=
+	local -i rval=
 
         # Trap for control-c
         trap control_c SIGINT
 
 	parseopts "$@"
 
-	mapfile -t ids < <(
-	brew --noauth list-tasks --user "${USER}" ${opts[@]} \
-		--all --method=build --quiet \
-		| awk '/^[0-9]/ { print $1 }'
-	)
+	[[ -n "$user" ]] || user="$USER"
+
+	lines=$(brew --noauth list-tasks --user "${user}" "${opts[@]}" \
+		--all --method=build --quiet)
+
+	rval=$?
+	(( rval == 0 )) || exitme "$rval" "brew list-tasks failed"
+
+	mapfile -t ids < <(printf '%s\n' "$lines" | awk '/^[0-9]/ { print $1 }')
+
+	(( $? == 0 )) || exitme $?
 
 	if ((${#ids[@]} > 0)); then
 		for id in ${ids[@]}; do
-  			echo "https://brewweb.engineering.redhat.com/brew/taskinfo?taskID=${id}"
+			echo "${brewlink}${id}"
 		done
 	else
 		echo "no tasks"
