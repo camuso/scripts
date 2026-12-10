@@ -1,0 +1,133 @@
+#!/bin/bash
+#
+# mybrewtasks
+#
+
+declare brewlink="https://brewweb.engineering.redhat.com/brew/taskinfo?taskID="
+
+[ -n "$MYDIR" ] || {
+	declare MYDIR=
+	MYDIR="$(dirname "$(readlink -f "$0")")"
+}
+
+declare -a opts=()
+declare -a ids=()
+
+declare usagestr="$(
+cat <<EOF
+
+$(basename "$0") [options]
+Options
+-------
+   a:after  : after given date, e.g. 2026-12-10
+   b:before : before given date, e.g. 2026-12-11
+
+\0
+EOF
+)"
+
+#** usage: print info and instructions to screen
+#
+# Global
+# 	usagestr
+#*
+usage() {
+	echo -e "$usagestr"
+}
+
+#** control_c: control-c trap
+#
+# Global
+#   CTLC_EXIT - bash environment variable
+#*
+control_c() {
+	echo -e "\nCtrl-c detected\nCleaning up and exiting."
+	exit $CTLC_EXIT
+}
+
+#** exitme
+#
+# Arguments
+#   $1 - exit code
+#   $2 - optional message
+#*
+exitme() {
+	local -i code="$1"
+	local msg="$2"
+
+	((code == 0)) && exit "$code"
+	echo -e "$msg"
+	usage
+	exit "$code"
+}
+
+#** check_arg
+#
+# Global
+#   argv - array containing command line arguments
+#*
+check_arg() {
+        local arg="$1"
+
+        # If 1st char is a hyphen, then invalid switch
+        [ "${arg:0:1}" == "-" ] && return 1
+
+        # Otherwise, add the arg to the argary
+        argv+=("$arg")
+        return 0
+}
+
+#** parseopts
+#
+# Global
+#   argv
+#   argc
+#*
+parseopts() {
+	while (($# > 0)); do
+	    case "$1" in
+		-a ) shift
+		     opts+="--after $1"
+		     ;;
+		-b ) shift
+		     opts+="--before $1"
+		     ;;
+		-h | --help )
+		     echo -e "$usagestr"
+		     exit 0
+		     ;;
+		* )  argv+=("$1")
+		     ;;
+	    esac
+	    shift
+	done
+}
+
+#** main
+#*
+main() {
+	local id=
+
+        # Trap for control-c
+        trap control_c SIGINT
+
+	parseopts "$@"
+
+	mapfile -t ids < <(
+	brew --noauth list-tasks --user "${USER}" ${opts[@]} \
+		--all --method=build --quiet \
+		| awk '/^[0-9]/ { print $1 }'
+	)
+
+	if ((${#ids[@]} > 0)); then
+		for id in ${ids[@]}; do
+  			echo "https://brewweb.engineering.redhat.com/brew/taskinfo?taskID=${id}"
+		done
+	else
+		echo "no tasks"
+	fi
+
+	exitme 0
+}
+
+main "$@"
