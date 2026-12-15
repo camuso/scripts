@@ -9,7 +9,7 @@ alwaysApply: false
 When the user asks to enrich a status report, or opens a `Status-*.txt` that still has `[ENRICH]` markers, rewrite those sections into management-ready prose.
 
 Typical triggers:
-- `mkstatus -s DATE ... -E` / `--enrich` (Cursor Agent CLI, non-interactive)
+- `mkstatus -s DATE ... -E` / `--enrich` (Claude Code via EnMaaS, non-interactive)
 - Manual: after `mkstatus` writes `~/status/Status-YYYY-MM-DD.txt`, ask to enrich it
 
 ## Workflow

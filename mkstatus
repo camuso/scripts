@@ -12,7 +12,7 @@
 # Usage:
 #   mkstatus config             # Interactive config menu
 #   mkstatus [OPTIONS]          # Generate report
-#   mkstatus -s DATE -E         # Generate and enrich via Cursor Agent
+#   mkstatus -s DATE -E         # Generate and enrich via Claude Code / EnMaaS
 #
 # Config: ~/.config/mkstatus/mkstatus-config
 #
@@ -25,6 +25,9 @@ declare -r CALENDAR_FILE="$HOME/status/calendar.ics"
 declare -r STATUS_DIR="$HOME/status"
 declare -r MR_REVIEW_DIR="$HOME/.data/mr-review"
 declare -r MR_REVIEW_LOG="$MR_REVIEW_DIR/mr-review-history.log"
+declare -r ENMAAS_DEFAULT_BASE_URL="https://api.enmaas.devshift.net"
+declare -r ENMAAS_SHARED_KEY_FILE="$HOME/.config/isb/api-keys/enmaas"
+declare -r ENRICH_MODEL_DEFAULT="claude-sonnet-4-6"
 
 # Default tool repos checked for Executive Summary "Tools" and AI chat mining
 declare -a TOOL_REPOS=(
@@ -36,7 +39,9 @@ declare -a TOOL_REPOS=(
 # Loaded from mkstatus-config (multi-value keys use arrays)
 declare cfg_calendar_zip=""
 declare cfg_ical_url=""
-declare cfg_cursor_api_key_file=""
+declare cfg_enmaas_api_key_file=""
+declare cfg_enmaas_base_url=""
+declare cfg_enrich_model=""
 declare -a cfg_chat_hosts=()
 declare -a cfg_review_hosts=()
 declare cfg_dirty=false
@@ -74,8 +79,8 @@ OPTIONS
     -f FILE     Output file (default: ~/status/Status-YYYY-MM-DD.txt)
     -e          Open in \$EDITOR after generating
     -E, --enrich
-                After generating, run Cursor agent to fill [ENRICH]
-                markers using .cursor/rules/mkstatus-enrich.mdc
+                After generating, run Claude Code via EnMaaS to fill
+                [ENRICH] markers using .cursor/rules/mkstatus-enrich.mdc
     -h          Show this help
 
 CONFIGURATION  ($MKSTATUS_CONF)
@@ -85,8 +90,12 @@ CONFIGURATION  ($MKSTATUS_CONF)
                                 Pulled via: cursor-sync-chats --pull HOST
     review-data: HOST           mr-review history host (repeatable)
                                 Synced via rsync of ~/.data/mr-review/mr-review-history.log
-    cursor-api-key-file: PATH   File containing CURSOR_API_KEY for -E/--enrich
-                                (or export CURSOR_API_KEY / run: cursor agent login)
+    enmaas-api-key-file: PATH   Optional override for EnMaaS key file.
+                                Default shared path (also used by isb):
+                                  $HOME/.config/isb/api-keys/enmaas
+                                Or export ENMAAS_API_KEY / ANTHROPIC_AUTH_TOKEN
+    enmaas-base-url: URL        EnMaaS gateway root (default: $ENMAAS_DEFAULT_BASE_URL)
+    enrich-model: NAME          Claude model id for -E (default: $ENRICH_MODEL_DEFAULT)
 
     Repo list remains: $REPOS_CONF
 
@@ -119,7 +128,9 @@ host_resolvable() {
 load_mkstatus_config() {
     cfg_calendar_zip=""
     cfg_ical_url=""
-    cfg_cursor_api_key_file=""
+    cfg_enmaas_api_key_file=""
+    cfg_enmaas_base_url=""
+    cfg_enrich_model=""
     cfg_chat_hosts=()
     cfg_review_hosts=()
 
@@ -165,7 +176,12 @@ EOCONF
         case "$key" in
             calendar-zip) cfg_calendar_zip=$(expand_path "$val") ;;
             ical-url)     cfg_ical_url="$val" ;;
-            cursor-api-key-file) cfg_cursor_api_key_file=$(expand_path "$val") ;;
+            enmaas-api-key-file|cursor-api-key-file)
+                # cursor-api-key-file kept as alias for old configs
+                cfg_enmaas_api_key_file=$(expand_path "$val")
+                ;;
+            enmaas-base-url) cfg_enmaas_base_url="$val" ;;
+            enrich-model) cfg_enrich_model="$val" ;;
             chat-host)    [[ -n "$val" ]] && cfg_chat_hosts+=("$val") ;;
             review-data)  [[ -n "$val" ]] && cfg_review_hosts+=("$val") ;;
             *) echo "Warning: unknown config key '$key'" >&2 ;;
@@ -193,10 +209,20 @@ HDR
         else
             echo "# ical-url: https://calendar.google.com/calendar/ical/.../basic.ics"
         fi
-        if [[ -n "$cfg_cursor_api_key_file" ]]; then
-            printf 'cursor-api-key-file: %s\n' "$cfg_cursor_api_key_file"
+        if [[ -n "$cfg_enmaas_api_key_file" ]]; then
+            printf 'enmaas-api-key-file: %s\n' "$cfg_enmaas_api_key_file"
         else
-            echo "# cursor-api-key-file: $HOME/.config/mkstatus/cursor-api-key"
+            echo "# enmaas-api-key-file: $HOME/.config/isb/api-keys/enmaas  # shared with isb"
+        fi
+        if [[ -n "$cfg_enmaas_base_url" ]]; then
+            printf 'enmaas-base-url: %s\n' "$cfg_enmaas_base_url"
+        else
+            echo "# enmaas-base-url: $ENMAAS_DEFAULT_BASE_URL"
+        fi
+        if [[ -n "$cfg_enrich_model" ]]; then
+            printf 'enrich-model: %s\n' "$cfg_enrich_model"
+        else
+            echo "# enrich-model: $ENRICH_MODEL_DEFAULT"
         fi
         echo ""
         if ((${#cfg_chat_hosts[@]})); then
@@ -231,7 +257,9 @@ show_mkstatus_config() {
     else
         echo "ical-url:     (unset)"
     fi
-    echo "cursor-api-key-file: ${cfg_cursor_api_key_file:-(unset; use env or cursor agent login)}"
+    echo "enmaas-api-key-file: ${cfg_enmaas_api_key_file:-(unset; shared default ~/.config/isb/api-keys/enmaas or ENMAAS_API_KEY)}"
+    echo "enmaas-base-url: ${cfg_enmaas_base_url:-$ENMAAS_DEFAULT_BASE_URL}"
+    echo "enrich-model: ${cfg_enrich_model:-$ENRICH_MODEL_DEFAULT}"
     if ((${#cfg_chat_hosts[@]})); then
         local h
         for h in "${cfg_chat_hosts[@]}"; do
@@ -301,9 +329,10 @@ mkstatus config menu
   5) Remove chat-host
   6) Add review-data host
   7) Remove review-data host
-  8) Set cursor-api-key-file (for -E/--enrich)
-  9) Edit repos.conf in \$EDITOR
- 10) Save
+  8) Set enmaas-api-key-file (for -E/--enrich)
+  9) Set enmaas-base-url / enrich-model
+ 10) Edit repos.conf in \$EDITOR
+ 11) Save
   0) Quit
 EOF
         read -r -p "Choice: " choice
@@ -390,24 +419,34 @@ EOF
                 fi
                 ;;
             8)
-                path=$(prompt_line "Path to file holding CURSOR_API_KEY" \
-                    "${cfg_cursor_api_key_file:-$CONF_DIR/cursor-api-key}")
+                path=$(prompt_line "Path to EnMaaS API key file (shared with isb)" \
+                    "${cfg_enmaas_api_key_file:-$HOME/.config/isb/api-keys/enmaas}")
                 path=$(expand_path "$path")
-                cfg_cursor_api_key_file="$path"
+                cfg_enmaas_api_key_file="$path"
                 cfg_dirty=true
                 if [[ ! -f "$path" ]]; then
-                    echo "Note: create $path with the key (chmod 600)."
-                    echo "Get a key from https://cursor.com/dashboard → API Keys"
-                    echo "Or run once: cursor agent login"
+                    echo "Note: create $path with the key (chmod 600; dir 700)."
+                    echo "Recommended shared path: ~/.config/isb/api-keys/enmaas"
+                    echo "Get a key from the EnMaaS portal (P&GE tooling)."
+                    echo "Or: export ENMAAS_API_KEY=... / ANTHROPIC_AUTH_TOKEN=..."
                 else
                     chmod 600 "$path" 2>/dev/null || true
                 fi
                 ;;
             9)
+                url=$(prompt_line "EnMaaS base URL" \
+                    "${cfg_enmaas_base_url:-$ENMAAS_DEFAULT_BASE_URL}")
+                cfg_enmaas_base_url="$url"
+                path=$(prompt_line "Enrich model id" \
+                    "${cfg_enrich_model:-$ENRICH_MODEL_DEFAULT}")
+                cfg_enrich_model="$path"
+                cfg_dirty=true
+                ;;
+            10)
                 init_repos_conf
                 ${EDITOR:-vi} "$REPOS_CONF"
                 ;;
-            10)
+            11)
                 save_mkstatus_config
                 ;;
             0|q|Q)
@@ -1034,104 +1073,105 @@ prepare_inputs() {
     sync_review_data_hosts
 }
 
-# Resolve Cursor Agent CLI: `cursor agent` or `cursor-agent` on PATH.
-find_cursor_agent() {
-    if command -v cursor &>/dev/null; then
-        # Prefer the IDE wrapper; it can bootstrap cursor-agent if needed.
-        printf '%s' "cursor-agent-via-cursor"
-        return 0
-    fi
-    if command -v cursor-agent &>/dev/null; then
-        printf '%s' "cursor-agent"
-        return 0
-    fi
-    return 1
+find_claude_cli() {
+    command -v claude &>/dev/null
 }
 
-run_cursor_agent() {
-    local mode
-    mode=$(find_cursor_agent) || return 1
-    case "$mode" in
-        cursor-agent-via-cursor)
-            cursor agent "$@"
-            ;;
-        cursor-agent)
-            cursor-agent "$@"
-            ;;
-        *)
-            return 1
-            ;;
-    esac
+# Load EnMaaS token into ANTHROPIC_* for Claude Code.
+# Order: env → configured file → shared isb path → legacy mkstatus path.
+ensure_enmaas_auth() {
+    local key="" base
+
+    if [[ -n "${ENMAAS_API_KEY:-}" ]]; then
+        key="$ENMAAS_API_KEY"
+    elif [[ -n "${ANTHROPIC_AUTH_TOKEN:-}" ]]; then
+        key="$ANTHROPIC_AUTH_TOKEN"
+    elif [[ -n "${ANTHROPIC_API_KEY:-}" ]]; then
+        key="$ANTHROPIC_API_KEY"
+    elif [[ -n "$cfg_enmaas_api_key_file" && -f "$cfg_enmaas_api_key_file" ]]; then
+        key=$(tr -d '[:space:]' < "$cfg_enmaas_api_key_file")
+    elif [[ -f "$ENMAAS_SHARED_KEY_FILE" ]]; then
+        key=$(tr -d '[:space:]' < "$ENMAAS_SHARED_KEY_FILE")
+    elif [[ -f "$CONF_DIR/enmaas-api-key" ]]; then
+        # Legacy per-tool path; prefer ENMAAS_SHARED_KEY_FILE going forward
+        key=$(tr -d '[:space:]' < "$CONF_DIR/enmaas-api-key")
+    fi
+
+    if [[ -z "$key" ]]; then
+        echo "Error: EnMaaS API key not found for Claude Code enrichment." >&2
+        echo "" >&2
+        echo "Store the key once (shared with isb):" >&2
+        echo "  mkdir -p -m 700 ~/.config/isb/api-keys" >&2
+        echo "  printf '%s\\n' 'YOUR_KEY' > ~/.config/isb/api-keys/enmaas" >&2
+        echo "  chmod 600 ~/.config/isb/api-keys/enmaas" >&2
+        echo "" >&2
+        echo "Or: export ENMAAS_API_KEY=... / ANTHROPIC_AUTH_TOKEN=..." >&2
+        echo "" >&2
+        echo "Meanwhile you can enrich in Cursor IDE chat:" >&2
+        echo "  Enrich the status report at <path-to-Status-*.txt>" >&2
+        return 1
+    fi
+
+    base="${cfg_enmaas_base_url:-$ENMAAS_DEFAULT_BASE_URL}"
+    base="${base%/}"
+    export ANTHROPIC_BASE_URL="$base"
+    export ANTHROPIC_AUTH_TOKEN="$key"
+    export ANTHROPIC_API_KEY="$key"
+    # Force Anthropic Messages via EnMaaS — clear Vertex/Bedrock provider
+    # selection left over from shell profiles / other tooling.
+    unset CLAUDE_CODE_USE_VERTEX ANTHROPIC_VERTEX_PROJECT_ID \
+          ANTHROPIC_VERTEX_BASE_URL CLOUD_ML_REGION \
+          CLAUDE_CODE_USE_BEDROCK ANTHROPIC_BEDROCK_BASE_URL \
+          CLAUDE_CODE_USE_FOUNDRY
+    # Empty string is treated as unset for provider selection in some versions
+    export CLAUDE_CODE_USE_VERTEX=""
+    export CLAUDE_CODE_USE_BEDROCK=""
+    return 0
 }
 
-# Load CURSOR_API_KEY from config file if not already in the environment.
-# IDE login does NOT authenticate the Agent CLI — need login or API key.
-ensure_cursor_agent_auth() {
-    if [[ -z "${CURSOR_API_KEY:-}" && -n "$cfg_cursor_api_key_file" && -f "$cfg_cursor_api_key_file" ]]; then
-        # Trim whitespace/newlines; do not echo the key
-        CURSOR_API_KEY=$(tr -d '[:space:]' < "$cfg_cursor_api_key_file")
-        export CURSOR_API_KEY
-    fi
-
-    if [[ -n "${CURSOR_API_KEY:-}" ]]; then
-        return 0
-    fi
-
-    # Session login from a prior `cursor agent login`
-    local status_out
-    status_out=$(run_cursor_agent status 2>&1 || true)
-    if ! grep -qi 'not logged in' <<<"$status_out"; then
-        return 0
-    fi
-
-    echo "Error: Cursor Agent CLI is not authenticated." >&2
-    echo "" >&2
-    echo "IDE chat login does not cover the Agent CLI used by -E/--enrich." >&2
-    echo "Pick one:" >&2
-    echo "  1) cursor agent login          # once; may open a browser" >&2
-    echo "  2) export CURSOR_API_KEY=...   # from https://cursor.com/dashboard → API Keys" >&2
-    echo "  3) mkstatus config → option 8  # set cursor-api-key-file (chmod 600)" >&2
-    echo "" >&2
-    echo "Meanwhile you can enrich in this IDE chat:" >&2
-    echo "  Enrich the status report at <path-to-Status-*.txt>" >&2
-    return 1
-}
-
-# Invoke Cursor agent non-interactively to fill [ENRICH] sections.
+# Invoke Claude Code via EnMaaS to fill [ENRICH] sections.
 enrich_status_report() {
     local report="$1"
     local rule="$MKSTATUS_WORKSPACE/.cursor/rules/mkstatus-enrich.mdc"
-    local prompt
+    local prompt rule_text model
 
     if [[ ! -f "$report" ]]; then
         echo "Error: report not found for enrichment: $report" >&2
         return 1
     fi
 
-    if ! grep -q '\[ENRICH' "$report"; then
-        echo "No [ENRICH] markers in $report; skipping agent enrichment."
+    # Real markers are "[ENRICH: ...]"; bare "[ENRICH]" in prose is not a marker.
+    if ! grep -q '\[ENRICH:' "$report"; then
+        echo "No [ENRICH:] markers in $report; skipping agent enrichment."
         return 0
     fi
 
-    if ! find_cursor_agent &>/dev/null; then
-        echo "Error: Cursor Agent CLI not found (need 'cursor' or 'cursor-agent' in PATH)." >&2
-        echo "Install with: curl -fsS https://cursor.com/install | bash" >&2
+    if ! find_claude_cli; then
+        echo "Error: Claude Code CLI not found (need 'claude' in PATH)." >&2
+        echo "Install Claude Code, then retry mkstatus -E." >&2
         echo "Or enrich manually in Cursor: \"Enrich the status report at $report\"" >&2
         return 1
     fi
 
-    if ! ensure_cursor_agent_auth; then
+    if ! ensure_enmaas_auth; then
         echo "Draft with [ENRICH] markers is still at: $report" >&2
         return 1
     fi
 
-    if [[ ! -f "$rule" ]]; then
+    rule_text=""
+    if [[ -f "$rule" ]]; then
+        rule_text=$(cat "$rule")
+    else
         echo "Warning: mkstatus-enrich rule missing at $rule" >&2
         echo "Continuing; prompt will still request the same enrichment behavior." >&2
     fi
 
+    model="${cfg_enrich_model:-$ENRICH_MODEL_DEFAULT}"
+
     prompt=$(cat <<EOF
-Follow the project rule mkstatus-enrich (see .cursor/rules/mkstatus-enrich.mdc).
+Follow these enrichment rules for a weekly status report:
+
+${rule_text}
 
 Enrich the weekly status report at:
   $report
@@ -1147,29 +1187,27 @@ EOF
 )
 
     echo ""
-    echo "Enriching $report via Cursor Agent (-E)..."
-    echo "Workspace: $MKSTATUS_WORKSPACE (loads mkstatus-enrich rule)"
+    echo "Enriching $report via Claude Code / EnMaaS (-E)..."
+    echo "Model: $model"
+    echo "Gateway: ${ANTHROPIC_BASE_URL}"
     echo ""
 
-    # --print: non-interactive; --force/--trust: allow edits without prompts
-    # --workspace: bin repo so .cursor/rules/mkstatus-enrich.mdc applies
-    # --add-dir: status dir so the report path is in-workspace for tools
-    if ! run_cursor_agent \
-        -p \
-        --force \
-        --trust \
-        --workspace "$MKSTATUS_WORKSPACE" \
+    if ! claude -p "$prompt" \
+        --output-format text \
+        --permission-mode acceptEdits \
+        --allowedTools "Read,Edit" \
+        --model "$model" \
         --add-dir "$STATUS_DIR" \
-        "$prompt"
+        --add-dir "$MKSTATUS_WORKSPACE"
     then
-        echo "Error: Cursor Agent enrichment failed." >&2
-        echo "If this was an auth error, run: cursor agent login" >&2
+        echo "Error: Claude Code enrichment failed." >&2
+        echo "Check EnMaaS key / VPN / model id, then retry." >&2
         echo "Draft with [ENRICH] markers is still at: $report" >&2
         return 1
     fi
 
-    if grep -q '\[ENRICH' "$report"; then
-        echo "Warning: [ENRICH] markers still present in $report after agent run." >&2
+    if grep -q '\[ENRICH:' "$report"; then
+        echo "Warning: [ENRICH:] markers still present in $report after agent run." >&2
         echo "You can re-run enrichment in Cursor chat, or: mkstatus -E is one-shot after generate." >&2
         return 1
     fi
@@ -1208,11 +1246,11 @@ main() {
 
     if $b_enrich; then
         enrich_status_report "$output_file" || exit 1
-    elif grep -q '\[ENRICH' "$output_file"; then
-        echo "Sections marked [ENRICH] are ready for Cursor rule enrichment:"
-        grep -n '\[ENRICH' "$output_file" | sed 's/^/  /'
+    elif grep -q '\[ENRICH:' "$output_file"; then
+        echo "Sections marked [ENRICH:] are ready for Claude/EnMaaS enrichment:"
+        grep -n '\[ENRICH:' "$output_file" | sed 's/^/  /'
         echo ""
-        echo "Re-run with -E/--enrich to fill them automatically, or ask Cursor:"
+        echo "Re-run with -E/--enrich (Claude Code / EnMaaS), or ask an IDE agent:"
         echo "  Enrich the status report at $output_file"
         echo "(uses the mkstatus-enrich rule under .cursor/rules/)."
     fi
