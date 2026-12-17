@@ -101,6 +101,9 @@ CONFIGURATION  ($MKSTATUS_CONF)
 
 FIRST-TIME SETUP
     mkstatus config
+    On first config (or first -E with no key), you are prompted for the
+    EnMaaS API key file path — any location is fine; default/shared with
+    isb is ~/.config/isb/api-keys/enmaas (mode 600).
 EOF
     exit 0
 }
@@ -314,9 +317,78 @@ prompt_line() {
     fi
 }
 
+# Prompt for EnMaaS key file path (and optionally paste the key).
+# Used by config menu and first -E/--enrich when no key is configured.
+# Returns 0 when a readable key file is in place; 1 on cancel/failure.
+prompt_enmaas_key_setup() {
+    local path parent key reply
+    local default="${cfg_enmaas_api_key_file:-$ENMAAS_SHARED_KEY_FILE}"
+
+    echo ""
+    echo "EnMaaS API key setup"
+    echo "  Choose any path you prefer (mode 600). Recommended shared"
+    echo "  location with isb: $ENMAAS_SHARED_KEY_FILE"
+    echo "  Or keep the secret in a vault and point here at a local copy."
+    path=$(prompt_line "EnMaaS API key file path" "$default")
+    path=$(expand_path "$path")
+    if [[ -z "$path" ]]; then
+        echo "Cancelled — no key path set." >&2
+        return 1
+    fi
+
+    cfg_enmaas_api_key_file="$path"
+    cfg_dirty=true
+
+    if [[ -f "$path" ]]; then
+        chmod 600 "$path" 2>/dev/null || true
+        echo "Using existing key file: $path"
+    else
+        parent=$(dirname "$path")
+        mkdir -p -m 700 "$parent" 2>/dev/null || mkdir -p "$parent"
+        read -r -p "File missing. Paste EnMaaS API key now? [Y/n]: " reply
+        if [[ ! "$reply" =~ ^[Nn] ]]; then
+            # Do not echo the secret
+            read -r -s -p "Paste API key (hidden): " key
+            echo ""
+            key=$(printf '%s' "$key" | tr -d '[:space:]')
+            if [[ -z "$key" ]]; then
+                echo "Empty key — path saved but file not created." >&2
+                echo "Create $path later (chmod 600), or export ENMAAS_API_KEY." >&2
+            else
+                printf '%s\n' "$key" > "$path"
+                chmod 600 "$path"
+                echo "Wrote key to $path (mode 600)."
+            fi
+        else
+            echo "Path recorded. Create $path with the key (chmod 600),"
+            echo "or: export ENMAAS_API_KEY=... / ANTHROPIC_AUTH_TOKEN=..."
+        fi
+    fi
+
+    save_mkstatus_config
+
+    if [[ -f "$path" && -s "$path" ]]; then
+        return 0
+    fi
+    return 1
+}
+
 config_menu() {
     load_mkstatus_config
-    local choice host path url idx
+    local choice host path url idx reply
+
+    # First invocation: offer EnMaaS key path before the menu loop.
+    if [[ -z "$cfg_enmaas_api_key_file" ]] \
+       && [[ ! -f "$ENMAAS_SHARED_KEY_FILE" ]] \
+       && [[ -z "${ENMAAS_API_KEY:-}${ANTHROPIC_AUTH_TOKEN:-}${ANTHROPIC_API_KEY:-}" ]] \
+       && [[ -t 0 ]]; then
+        echo ""
+        echo "No EnMaaS API key configured yet (needed for -E/--enrich)."
+        read -r -p "Configure EnMaaS key path now? [Y/n]: " choice
+        if [[ ! "$choice" =~ ^[Nn] ]]; then
+            prompt_enmaas_key_setup || true
+        fi
+    fi
 
     while true; do
         show_mkstatus_config
@@ -419,19 +491,7 @@ EOF
                 fi
                 ;;
             8)
-                path=$(prompt_line "Path to EnMaaS API key file (shared with isb)" \
-                    "${cfg_enmaas_api_key_file:-$HOME/.config/isb/api-keys/enmaas}")
-                path=$(expand_path "$path")
-                cfg_enmaas_api_key_file="$path"
-                cfg_dirty=true
-                if [[ ! -f "$path" ]]; then
-                    echo "Note: create $path with the key (chmod 600; dir 700)."
-                    echo "Recommended shared path: ~/.config/isb/api-keys/enmaas"
-                    echo "Get a key from the EnMaaS portal (P&GE tooling)."
-                    echo "Or: export ENMAAS_API_KEY=... / ANTHROPIC_AUTH_TOKEN=..."
-                else
-                    chmod 600 "$path" 2>/dev/null || true
-                fi
+                prompt_enmaas_key_setup || true
                 ;;
             9)
                 url=$(prompt_line "EnMaaS base URL" \
@@ -1077,30 +1137,49 @@ find_claude_cli() {
     command -v claude &>/dev/null
 }
 
+# Resolve EnMaaS token from env / configured paths (no prompting).
+# Sets global _enmaas_resolved_key on success.
+_enmaas_resolved_key=""
+_resolve_enmaas_key() {
+    _enmaas_resolved_key=""
+    if [[ -n "${ENMAAS_API_KEY:-}" ]]; then
+        _enmaas_resolved_key="$ENMAAS_API_KEY"
+    elif [[ -n "${ANTHROPIC_AUTH_TOKEN:-}" ]]; then
+        _enmaas_resolved_key="$ANTHROPIC_AUTH_TOKEN"
+    elif [[ -n "${ANTHROPIC_API_KEY:-}" ]]; then
+        _enmaas_resolved_key="$ANTHROPIC_API_KEY"
+    elif [[ -n "$cfg_enmaas_api_key_file" && -f "$cfg_enmaas_api_key_file" ]]; then
+        _enmaas_resolved_key=$(tr -d '[:space:]' < "$cfg_enmaas_api_key_file")
+    elif [[ -f "$ENMAAS_SHARED_KEY_FILE" ]]; then
+        _enmaas_resolved_key=$(tr -d '[:space:]' < "$ENMAAS_SHARED_KEY_FILE")
+    elif [[ -f "$CONF_DIR/enmaas-api-key" ]]; then
+        # Legacy per-tool path; prefer ENMAAS_SHARED_KEY_FILE going forward
+        _enmaas_resolved_key=$(tr -d '[:space:]' < "$CONF_DIR/enmaas-api-key")
+    fi
+    [[ -n "$_enmaas_resolved_key" ]]
+}
+
 # Load EnMaaS token into ANTHROPIC_* for Claude Code.
 # Order: env → configured file → shared isb path → legacy mkstatus path.
+# On first interactive -E with no key, prompts for a configurable key path.
 ensure_enmaas_auth() {
     local key="" base
 
-    if [[ -n "${ENMAAS_API_KEY:-}" ]]; then
-        key="$ENMAAS_API_KEY"
-    elif [[ -n "${ANTHROPIC_AUTH_TOKEN:-}" ]]; then
-        key="$ANTHROPIC_AUTH_TOKEN"
-    elif [[ -n "${ANTHROPIC_API_KEY:-}" ]]; then
-        key="$ANTHROPIC_API_KEY"
-    elif [[ -n "$cfg_enmaas_api_key_file" && -f "$cfg_enmaas_api_key_file" ]]; then
-        key=$(tr -d '[:space:]' < "$cfg_enmaas_api_key_file")
-    elif [[ -f "$ENMAAS_SHARED_KEY_FILE" ]]; then
-        key=$(tr -d '[:space:]' < "$ENMAAS_SHARED_KEY_FILE")
-    elif [[ -f "$CONF_DIR/enmaas-api-key" ]]; then
-        # Legacy per-tool path; prefer ENMAAS_SHARED_KEY_FILE going forward
-        key=$(tr -d '[:space:]' < "$CONF_DIR/enmaas-api-key")
+    if _resolve_enmaas_key; then
+        key="$_enmaas_resolved_key"
+    elif [[ -t 0 && -t 1 ]]; then
+        echo "EnMaaS API key not found for Claude Code enrichment." >&2
+        echo "Configure a key file path (any location you prefer)." >&2
+        if prompt_enmaas_key_setup && _resolve_enmaas_key; then
+            key="$_enmaas_resolved_key"
+        fi
     fi
 
     if [[ -z "$key" ]]; then
         echo "Error: EnMaaS API key not found for Claude Code enrichment." >&2
         echo "" >&2
-        echo "Store the key once (shared with isb):" >&2
+        echo "Run: mkstatus config   # option 8, or first-run prompt" >&2
+        echo "Or store the key once (shared with isb):" >&2
         echo "  mkdir -p -m 700 ~/.config/isb/api-keys" >&2
         echo "  printf '%s\\n' 'YOUR_KEY' > ~/.config/isb/api-keys/enmaas" >&2
         echo "  chmod 600 ~/.config/isb/api-keys/enmaas" >&2
